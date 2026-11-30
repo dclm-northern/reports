@@ -260,6 +260,8 @@ table.data tr.row-dlcf > th:first-child { box-shadow: inset 4px 0 0 var(--dlcf);
 table.data tr.row-dlso > th a { color: var(--dlso); }
 table.data tr.row-dlcf > th a { color: var(--dlcf); }
 table.data tr.row-fs.row-missing > * { font-style: normal; }
+.card.figure.fig-dlso { border-left: 4px solid var(--dlso); }
+.card.figure.fig-dlcf { border-left: 4px solid var(--dlcf); }
 .table-box.cards table.data tr.row-dlso { border-left: 4px solid var(--dlso); }
 .table-box.cards table.data tr.row-dlcf { border-left: 4px solid var(--dlcf); }
 @media print { table.data tr.row-dlso > *, table.data tr.row-dlcf > * { background: #f3f3f3 !important; } }
@@ -449,3 +451,24 @@ tr.more-rows td { text-align: center !important; padding: .8rem !important; back
   .guest-visual-mark { display: grid !important; }
   .guest:has(.guest-visual-mark) .guest-form .mark { display: none; }
 }
+
+/* ---------- finishing touches ---------- */
+/* Signing out is a plain action in the bar, not an alarm (the menu keeps the red button). */
+.top .btn.top-out, :root[data-theme="dark"] .top .btn.top-out { background: transparent; border: 1px solid rgba(255, 255, 255, .38); color: #fff; }
+.top .btn.top-out:hover { background: rgba(255, 255, 255, .12); border-color: rgba(255, 255, 255, .65); color: #fff; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .top .btn.top-out { color: #fff; } }
+/* The connection marker: a dot that says at a glance whether the device is working on its own. */
+.outbox-pill { display: inline-flex; align-items: center; gap: .4rem; }
+.outbox-pill::before { content: ''; width: .5rem; height: .5rem; border-radius: 50%; background: currentColor; flex: none; }
+.outbox-pill.off::before { animation: zas-pulse 1.6s ease-in-out infinite; }
+@keyframes zas-pulse { 50% { opacity: .3; } }
+@media (prefers-reduced-motion: reduce) { .outbox-pill.off::before { animation: none; } }
+@media (max-width: 420px) { .outbox-pill { padding: .28rem .55rem; font-size: .76rem; } }
+/* Close stays a compact button beside the title on phones. */
+@media (max-width: 767px) {
+  .page-head:has(> .close-page) { display: flex; flex-wrap: nowrap; align-items: flex-start; }
+  .page-head:has(> .close-page) > div { flex: 1 1 auto; min-width: 0; }
+  .page-head > .close-page { flex: 0 0 auto; min-height: 42px; padding: .25rem .8rem; }
+}
+/* Figures line up digit under digit in tables and tiles. */
+.figure .value, table.data td, .total-line b { font-variant-numeric: tabular-nums; }

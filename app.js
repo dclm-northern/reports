@@ -124,7 +124,11 @@ var Z = (function () {
         if (SAVED[action]) Local.savePage(action, payload, r.data);
         return r.data;
       }
-      if (r.code === 'SESSION' && action !== 'login') signedOut(state.offlineOnly ? 'The network is back. Sign in to send the reports waiting on this device and to see the latest figures.' : r.message);
+      if (r.code === 'SESSION' && action !== 'login') {
+        // Someone typing a report must not lose it: keep the page and carry on as if offline.
+        if (state.token && Local.ready() && unsaved().length) sessionLost();
+        else signedOut(state.offlineOnly ? 'The network is back. Sign in to send the reports waiting on this device and to see the latest figures.' : r.message);
+      }
       throw r;
     }, function (err) {
       if (err && err.offline) {
@@ -410,13 +414,35 @@ var Z = (function () {
     (window.crypto || window.msCrypto).getRandomValues(a);
     return Array.prototype.map.call(a, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
   }
+  /**
+   * The one-per-week (or per day, or per month) key of a report, worked out on the device the same
+   * way as on the server, so the same report cannot be kept twice while waiting for the network.
+   */
+  function slotOf(action, p) {
+    var d = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(p.report_date || ''));
+    var wk = d ? d[1] + '-' + d[2] + '|w' + Math.ceil(Number(d[3]) / 7) : '';
+    if (action === 'fs.create') return wk && p.institution_id && p.type_id ? 'f|' + p.institution_id + '|' + p.type_id + '|' + wk : '';
+    if (action !== 'entry.create') return '';
+    if (p.kind === 'attendance') return wk && p.location_id && p.type_id ? 'a|' + p.location_id + '|' + p.type_id + '|' + wk : '';
+    if (p.kind === 'hcf') return wk && p.hcf_id ? 'h|' + p.hcf_id + '|' + wk : '';
+    if (p.kind === 'gck') return p.period_id && p.location_id && p.gck_day ? 'g|' + p.period_id + '|' + p.location_id + '|' + p.gck_day : '';
+    if (p.kind === 'metrics') return p.location_id && p.month ? 'm|' + p.location_id + '|' + p.month : '';
+    return '';
+  }
   /** Keep a report on this device until there is network. Throws a plain message when it cannot. */
   function queue(action, payload, label) {
     var list = boxAll();
+    var slot = slotOf(action, payload);
+    var twin = slot ? list.filter(function (x) { return x.uid === state.me.id && x.action === action && slotOf(x.action, x.payload) === slot; })[0] : null;
+    if (twin) {
+      var tl = twin.label || {};
+      throw { message: 'The same report (' + [tl.unit, tl.meeting].filter(Boolean).join(', ') + ', the same week) is already waiting on this device, kept on ' + when(twin.at.replace('T', ' ').substring(0, 19))
+        + '. Only one is accepted. To change its figures, remove it under Reports waiting to be sent and enter it again.', code: 'TWIN' };
+    }
     if (list.length >= LIMIT) throw { message: 'This device is already keeping ' + LIMIT + ' reports waiting for the network, which is the most it keeps. They are sent as soon as there is network; then you can enter more.' };
     var p = {};
     Object.keys(payload).forEach(function (k) { if (k !== 'confirmed' && k !== 'client_ref') p[k] = payload[k]; });
-    var item = { ref: payload.client_ref || newRef(), uid: state.me.id, user: state.me.full_name, action: action, payload: p, label: label || {}, at: new Date().toISOString(), status: 'waiting', review: !state.token && !state.vaultOK };
+    var item = { ref: payload.client_ref || newRef(), uid: state.me.id, user: state.me.full_name, action: action, payload: p, label: label || {}, at: new Date().toISOString(), status: 'waiting', review: !state.token && !state.vaultOK, confirmed: payload.confirmed === '1' || undefined };
     list.push(item);
     if (!boxSave(list)) throw { message: 'This report could not be kept on the device: its storage is full or switched off (for example in a private window). It has not been saved. Write the figures down and enter them when there is network.' };
     badge();
@@ -456,10 +482,65 @@ var Z = (function () {
       return sent;
     }, function () { flushing = false; return 0; });
   }
-  window.addEventListener('online', function () { setTimeout(flush, 1500); });
+  /*
+   * Working offline after the password was checked on this device: the password is held in
+   * this tab's memory only (never stored), so that as soon as the server can be reached again
+   * the person is signed in by themselves and the waiting reports are sent without anyone
+   * having to remember to sign in. It is forgotten on signing in, on signing out, and when the
+   * tab is closed.
+   */
+  var resume = null, probing = false;
+  function resumeWith(username, password) { resume = username && password ? { u: String(username), p: String(password) } : null; }
+  function reconnect() {
+    if (probing || !state.offlineOnly || state.token || !resume || navigator.onLine === false) return Promise.resolve(false);
+    probing = true;
+    var creds = resume;
+    return ask_('login', { username: creds.u, password: creds.p }).then(function (d) {
+      probing = false;
+      if (!state.offlineOnly || !state.me || d.me.id !== state.me.id) return false;   // signed out meanwhile
+      resume = null;
+      state.token = d.token; state.me = d.me; state.offlineOnly = false;
+      rememberMe(d.me);
+      try { sessionStorage.setItem('zas-token', d.token); } catch (e) {}
+      return Local.unlock(d.me, creds.p).then(function (ok) { state.vaultOK = !!ok; }).then(function () {
+        badge();
+        var waiting = boxMine().filter(function (x) { return x.status === 'waiting'; }).length;
+        toast(waiting ? 'The network is back: signed in again. Sending ' + waiting + ' waiting report' + (waiting === 1 ? '' : 's') + '…' : 'The network is back: signed in again.');
+        // A form being filled in stays as it is; any other page is drawn again with fresh figures.
+        if (!unsaved().length) route();
+        else { setTimeout(flush, 0); setTimeout(prepare, 1500); }
+        return true;
+      });
+    }, function (err) {
+      probing = false;
+      if (err && err.offline) return false;   // still no network: try again later
+      // The server answered but would not sign in (the password was changed, the account was
+      // switched off, too many tries): ask the person to sign in themselves.
+      resume = null; badge();
+      notify('The network is back, but you need to sign in again' + (boxMine().length ? ' to send the reports waiting on this device' : '') + '. ' + (err && err.message ? err.message : ''), 'Sign in', function () { askSignIn(); });
+      return false;
+    });
+  }
+  /** The session ended (30 minutes without the server) while a report was being typed. */
+  function sessionLost() {
+    state.token = null; state.offlineOnly = true;
+    try { sessionStorage.removeItem('zas-token'); } catch (e) {}
+    badge();
+    notify('Your session has ended. What you are typing is safe: save it and it is kept on this device. Then sign in to send it.', 'Sign in', function () { askSignIn(); });
+  }
+  function askSignIn() {
+    var go = function () { signedOut(boxMine().length ? 'Sign in to send the reports waiting on this device.' : 'Sign in again.'); };
+    if (!unsaved().length) return go();
+    ask({ title: 'Leave without saving?', message: 'The report you are typing has not been saved. Save it first (it is kept on this device), or leave it and sign in now.', ok: 'Sign in now', cancel: 'Stay and save it', tone: 'warn' })
+      .then(function (yes) { if (yes) { unsaved().forEach(function (f) { f.dirty = false; }); go(); } });
+  }
+  /** Working on the device with the network there but no way to sign in by itself: the person must sign in. */
+  function needsSignIn() { return !!(state.offlineOnly && !resume && !state.offline && navigator.onLine !== false); }
+  function tryAgain() { if (navigator.onLine === false) return; if (state.offlineOnly) reconnect(); else flush(); }
+  window.addEventListener('online', function () { setTimeout(tryAgain, 1500); });
   // Phones pause pages in the background: try again as soon as the system is in front again.
-  document.addEventListener('visibilitychange', function () { if (!document.hidden && navigator.onLine !== false) setTimeout(flush, 800); });
-  setInterval(function () { if (navigator.onLine !== false) flush(); }, 60 * 1000);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) setTimeout(tryAgain, 800); });
+  setInterval(tryAgain, 30 * 1000);
 
   /** The marker in the top bar: no network, reports waiting, reports needing attention. */
   function badge() {
@@ -469,7 +550,8 @@ var Z = (function () {
     var waiting = mine.filter(function (x) { return x.status === 'waiting'; }).length;
     var problems = mine.length - waiting;
     var parts = [];
-    if (state.offline || state.offlineOnly) parts.push('No network');
+    if (needsSignIn()) parts.push('Sign in to send');
+    else if (state.offline || state.offlineOnly) parts.push('No network');
     if (waiting) parts.push(waiting + ' waiting');
     if (problems) parts.push(problems + ' to check');
     pill.textContent = parts.join(' · ');
@@ -480,6 +562,7 @@ var Z = (function () {
   function signedOut(message) {
     closeDrawer();
     state.token = null; state.me = null; state.cache = {}; state.offlineOnly = false; state.vaultOK = false;
+    resume = null;
     Local.lock();
     try { sessionStorage.removeItem('zas-token'); } catch (e) {}
     App.login(message);
@@ -666,10 +749,10 @@ var Z = (function () {
     if (me.arm) {
       // DLSO and DLCF coordinators: their own arm only.
       var A = me.armLabel, places = me.arm === 'dlso' ? '/schools' : '/campuses';
-      return [['', [['/', 'Home']]], [A.code, [['/fs/entry/new', 'Enter a report'], ['/fs/entry', 'Reports entered'], ['/reports/' + me.arm, A.code + ' report'], [places, A.places]]],
+      return [['', [['/', 'Home']]], [A.code, [['/fs/entry/new', 'Enter a report'], ['/fs/entry', 'Reports entered'], ['/outbox', 'Waiting to be sent'], ['/reports/' + me.arm, A.code + ' report'], [places, A.places]]],
         ['Account', [['/account', 'Change password']]]];
     }
-    var entry = [['/entry/attendance', 'Attendance'], ['/entry/hcf', 'HCF attendance'], ['/entry/gck', 'GCK'], ['/entry/metrics', 'Church Metrics']];
+    var entry = [['/entry/attendance', 'Attendance'], ['/entry/hcf', 'HCF attendance'], ['/entry/gck', 'GCK'], ['/entry/metrics', 'Church Metrics'], ['/outbox', 'Waiting to be sent']];
     var reports = [['/reports/attendance', 'Attendance report'], ['/reports/hcf', 'HCF report'], ['/reports/daily', 'Daily report'],
       ['/reports/metrics', 'Church Metrics report'], ['/reports/gck', 'GCK report'], ['/reports/compliance', 'Submission status'], ['/reports/analysis', 'Analysis']];
     if (r <= 2) reports = reports.concat([['/reports/dlso', 'DLSO report'], ['/reports/dlcf', 'DLCF report'], ['/reports/overview', 'Overall picture']]);
@@ -1146,18 +1229,26 @@ var Z = (function () {
       var label = btn.textContent;
       btn.textContent = 'Saving…';
       showFieldErrors(form, null);
+      /*
+       * Keep the report on this device. What the server would only ask when it is sent (a
+       * meeting dated on another day than its usual day) is asked now, while the person still
+       * has the paper in hand; the answer goes with the report.
+       */
+      var hold = function () {
+        var note = !payload.confirmed && !payload.confirmed_day && form.offlineDoubt ? form.offlineDoubt(payload) : null;
+        return (note ? ask({ title: 'Please check before saving', message: note, after: 'If the date is correct, keep the report. Otherwise go back and change it.', ok: 'Keep it', cancel: 'Go back and check', tone: 'warn' })
+          .then(function (yes) { if (!yes) throw { message: 'Not saved yet. Check the date, then save again.' }; payload.confirmed_day = '1'; }) : Promise.resolve())
+          .then(function () { return { queued: queue(action, payload, form.offlineLabel ? form.offlineLabel(payload) : null) }; });
+      };
       if (state.offlineOnly && form.dataset.offline) {
         // Working with no network and no session: keep it at once (it is checked when sent).
-        try { var held = queue(action, payload, form.offlineLabel ? form.offlineLabel(payload) : null); }
-        catch (err) { showFieldErrors(form, err); btn.removeAttribute('aria-busy'); btn.textContent = label; return; }
-        form.dirty = false; done({ queued: held }, payload); btn.removeAttribute('aria-busy'); btn.textContent = label;
+        hold().then(function (held) { form.dirty = false; done(held, payload); }, function (err) { showFieldErrors(form, err); })
+          .then(function () { btn.removeAttribute('aria-busy'); btn.textContent = label; });
         return;
       }
       var send = function () {
         return call(action, payload).catch(function (err) {
-          if (err && err.offline && form.dataset.offline && state.me) {
-            return { queued: queue(action, payload, form.offlineLabel ? form.offlineLabel(payload) : null) };
-          }
+          if (err && err.offline && form.dataset.offline && state.me) return hold();
           // Figures worth a second look: ask once, then save again with the answer.
           if (err && err.code === 'CONFIRM') {
             var notes = err.fields && err.fields._notes;
@@ -1291,7 +1382,7 @@ var Z = (function () {
   return {
     date: date, when: when, closeBtn: closeBtn, lc: function (l) { l = String(l || ''); return /^[A-Z][a-z]/.test(l) ? l.charAt(0).toLowerCase() + l.slice(1) : l; },
     state: state, esc: esc, num: num, money: money, pct: pct, $: $, $$: $$, href: href, go: go, call: call, toast: toast, ask: ask, route: route,
-    outbox: { mine: boxMine, change: boxChange, flush: flush, queue: queue, limit: LIMIT }, offlineProfile: offlineProfile, rememberMe: rememberMe, badge: badge, local: Local, notify: notify,
+    outbox: { mine: boxMine, change: boxChange, flush: flush, queue: queue, limit: LIMIT }, resumeWith: resumeWith, reconnect: reconnect, needsSignIn: needsSignIn, offlineProfile: offlineProfile, rememberMe: rememberMe, badge: badge, local: Local, notify: notify,
     icon: icon, reportHtml: reportHtml, sectionHtml: sectionHtml, picker: picker, bindForm: bindForm, field: field, text: text, showFieldErrors: showFieldErrors,
     chart: chart, labelThemeButton: labelThemeButton, parseHash: parseHash, signedOut: signedOut, formData: formData, LABEL: LABEL
   };

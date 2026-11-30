@@ -109,8 +109,11 @@ var App = (function () {
       Z.local.unlockOffline(d.username, d.password).then(function (uid) {
         if (uid !== prof.id) throw { none: true };
         Z.state.me = prof; Z.state.token = null; Z.state.offlineOnly = true; Z.state.vaultOK = true;
-        Z.toast('No network: working on this device.');
-        location.hash = '#/'; Z.route();
+        // Held in this tab's memory only, so the person is signed in by themselves when the network returns.
+        Z.resumeWith(d.username, d.password);
+        Z.toast('No network: working on this device. You will be signed in by yourself when the network returns.');
+        // Stay on the page that was open (a report form, say); otherwise the home page.
+        if (!location.hash || location.hash === '#') location.hash = '#/'; else Z.route();
       }).catch(function (e) {
         if (e && e.wrong) Z.showFieldErrors(f, { message: 'There is no network, and the password is not the one last used on this device.', fields: { password: 'Check the password and try again.' } });
         else offerOffline();
@@ -120,6 +123,7 @@ var App = (function () {
     f.addEventListener('zas-offline', tryOffline);
     ($('#f_username').value ? $('#f_password') : $('#f_username')).focus();
     Z.bindForm(f, 'login', null, function (d, payload) {
+      Z.resumeWith(null);
       Z.state.token = d.token; Z.state.me = d.me; Z.state.offlineOnly = false;
       Z.rememberMe(d.me);
       try { sessionStorage.setItem('zas-token', d.token); } catch (e) {}
@@ -316,8 +320,15 @@ var App = (function () {
         + (d.gck ? '<li><span class="grow"><b>GCK: ' + esc(d.gck.name) + '</b><span class="small muted">' + num(d.gck.converts) + ' converts, ' + num(d.gck.newcomers) + ' newcomers</span></span><a href="' + esc(href('/reports/gck', { level: q.level, id: q.id, period: d.gck.id })) + '"><b>' + num(d.gck.attendance) + '</b></a></li>' : '')
         + '</ul></div></div>';
       if (d.counts.length) {
-        h += '<h2 style="margin:1.2rem 0 .2rem">Reporting this month</h2><p class="small muted">' + esc(d.type.code) + ' for locations and above; HCF reports for HCF locations.</p><div class="grid g2 g5" style="margin-bottom:1rem">'
-          + d.counts.map(function (c) { return '<div class="card figure"><span class="label">' + esc(c.label) + ' reporting</span><div class="value">' + num(c.reporting) + ' <span class="of">of ' + num(c.active) + '</span></div></div>'; }).join('') + '</div>';
+        var hasArms = d.counts.some(function (c) { return c.arm; });
+        h += '<h2 style="margin:1.2rem 0 .2rem">Reporting this month</h2><p class="small muted">' + esc(d.type.code) + ' for locations and above; HCF reports for HCF locations' + (hasArms ? '; ' + esc(d.type.code) + ' reports for the DLSO and DLCF fellowships' : '') + '.</p><div class="grid g2 g5" style="margin-bottom:1rem">'
+          + d.counts.map(function (c) {
+            if (!c.arm) return '<div class="card figure"><span class="label">' + esc(c.label) + ' reporting</span><div class="value">' + num(c.reporting) + ' <span class="of">of ' + num(c.active) + '</span></div></div>';
+            // DLSO and DLCF: how many fellowships there are, and how many reported this meeting.
+            var to = href('/reports/' + c.level, { level: q.level, id: q.id, month: d.month, type: c.reporting === null ? '' : d.type.code, by: 'institution' });
+            return '<a class="card figure fig-' + c.level + '" href="' + esc(to) + '"><span class="label">' + esc(c.label) + '</span><div class="value">' + num(c.active) + '</div><div class="sub">'
+              + (c.reporting === null ? 'They do not hold ' + esc(d.type.code) : num(c.reporting) + ' of ' + num(c.active) + ' sent ' + esc(d.type.code) + ' reports') + '</div></a>';
+          }).join('') + '</div>';
         if (!d.counts.some(function (c) { return c.active; })) h += '<div class="notice info">No units have been created yet. Start under Organisation in the menu.</div>';
       }
       var drill = function (l) { return href('/', Object.assign({}, keep, { level: l.level, id: l.id })); };
@@ -511,6 +522,11 @@ var App = (function () {
       if (!editing) {
         form.dataset.offline = '1';
         form.offlineLabel = function (pl) { return reportLabel(form, KIND[kind].one, pl); };
+        form.offlineDoubt = function (pl) {
+          var t = kind === 'attendance' ? s.types.filter(function (x) { return String(x.id) === String(pl.type_id); })[0]
+            : kind === 'hcf' ? s.types.filter(function (x) { return x.is_hcf; })[0] : null;
+          return usualDay(t, pl.report_date);
+        };
       }
       Z.bindForm(form, editing ? 'entry.update' : 'entry.create', editing ? { kind: kind, id: rep.id, version: rep.version, p: rep.p } : { kind: kind }, function (d) {
         if (editing) { Z.toast('Correction saved.'); Z.go('/entry/' + kind + '/' + rep.id, { p: d && d.p ? d.p : rep.p }); return; }
@@ -526,6 +542,15 @@ var App = (function () {
       });
       form.addEventListener('click', function (e) { if (e.target.matches && e.target.matches('[data-open-existing]')) { e.preventDefault(); } });
     });
+  }
+
+  /** A meeting dated on another day than its usual day: the note to show, or null. */
+  function usualDay(t, date) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(date || ''));
+    if (!t || !m || t.weekday === null || t.weekday === undefined || t.weekday === '') return null;
+    var DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+    var wd = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).getUTCDay();
+    return wd === Number(t.weekday) ? null : t.code + ' is usually held on a ' + DAYS[Number(t.weekday)] + ', but the date entered, ' + Z.date(date) + ', is a ' + DAYS[wd] + '.';
   }
 
   /** What the waiting list shows for a report kept on the device. */
@@ -546,8 +571,8 @@ var App = (function () {
     wireSum(form);
     var n = Z.outbox.mine().length;
     var box = $('[data-form-error]', form);
-    box.innerHTML = '<div class="notice warn" role="status"><b>No network, so this report is kept on this device.</b> It will be sent by itself as soon as the network returns'
-      + (Z.state.offlineOnly ? ' and you sign in' : '') + '. ' + n + ' report' + (n === 1 ? ' is' : 's are') + ' waiting. <a href="#/outbox">See them</a>, or enter the next one below.</div>';
+    var signIn = Z.needsSignIn();
+    box.innerHTML = '<div class="notice warn" role="status"><b>Kept on this device.</b> ' + (signIn ? 'It will be sent as soon as you sign in again. ' : 'It will be sent by itself as soon as the network returns. ') + n + ' report' + (n === 1 ? ' is' : 's are') + ' waiting. <a href="#/outbox">See them</a>, or enter the next one below.</div>';
     box.scrollIntoView({ block: 'center' });
   }
 
@@ -569,8 +594,9 @@ var App = (function () {
     };
     var h = '<div class="page-head"><div><h1>Reports waiting to be sent</h1><p class="small muted">Reports entered on this device with no network. They are sent by themselves when the network returns. This device keeps at most ' + Z.outbox.limit + '.</p></div>'
       + Z.closeBtn('#/') + '</div>';
-    if (off) h += '<div class="notice warn" role="status">No network just now. ' + (Z.state.offlineOnly ? 'When it returns, sign in to send these reports.' : 'They will be sent when it returns.') + '</div>';
-    if (Z.state.offlineOnly) h += '<div class="btn-row" style="margin-bottom:1rem"><button type="button" class="btn primary" data-ob-signin>Sign in to send</button></div>';
+    var needSignIn = Z.needsSignIn();
+    if (needSignIn) h += '<div class="notice warn" role="status">You are signed out. Sign in to send these reports.</div><div class="btn-row" style="margin-bottom:1rem"><button type="button" class="btn primary" data-ob-signin>Sign in to send</button></div>';
+    else if (off) h += '<div class="notice warn" role="status">No network just now. They will be sent by themselves as soon as it returns' + (Z.state.offlineOnly ? ' (you will be signed in again by yourself)' : '') + '.</div>';
     if (!mine.length) h += '<div class="card empty">No reports are waiting on this device.</div>';
     if (review.length && !Z.state.offlineOnly) h += '<div class="card pad" style="margin-bottom:1rem"><h2>Entered while signed out</h2><p class="small muted">These were entered on this device with no network before you signed in. Check that they are yours and correct, then send them.</p><ul class="list" style="margin:0 -1rem">' + review.map(line).join('') + '</ul><div class="btn-row" style="margin-top:.75rem"><button type="button" class="btn primary" data-ob-accept>Send these ' + review.length + '</button></div></div>';
     else if (review.length) h += '<div class="card"><ul class="list">' + review.map(line).join('') + '</ul></div>';
@@ -858,9 +884,12 @@ var App = (function () {
       if (!editing) {
         form.dataset.offline = '1';
         form.offlineLabel = function (pl) { return reportLabel(form, A.code + ' report', pl); };
+        form.offlineDoubt = function (pl) { return usualDay(s.types.filter(function (x) { return String(x.id) === String(pl.type_id); })[0], pl.report_date); };
       }
       Z.bindForm(form, editing ? 'fs.update' : 'fs.create', editing ? { id: x.id, p: x.p, version: x.version } : null, function (d) {
         if (editing) { Z.toast('Correction saved.'); Z.go('/fs/entry/' + d.id, { p: d.p }); return; }
+        // One report a week for each meeting: the next one is usually another meeting, so choose it again.
+        $('#f_type_id', form).value = '';
         if (d && d.queued) { heldOnDevice(form); return; }
         Z.toast('Report saved.');
         $$('[data-field] input[inputmode]', form).forEach(function (i) { i.value = ''; });
